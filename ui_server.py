@@ -27,6 +27,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("CRAFTLAND_DATA_DIR", BASE_DIR)
 os.makedirs(DATA_DIR, exist_ok=True)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+SUPABASE_TABLE = os.environ.get("SUPABASE_ACCOUNTS_TABLE", "craftland_accounts")
+if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
+    raise RuntimeError("Set both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or leave both unset.")
+SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
@@ -128,6 +134,73 @@ def _norm_account_entry(x):
     out["uid"] = uid
     out["password"] = pwd
     return out
+
+
+def _supabase_request(method, query="", payload=None, headers=None):
+    """Make one server-side PostgREST request using only the Railway secret."""
+    if not SUPABASE_ENABLED:
+        return None
+    url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}"
+    if query:
+        url += "?" + query
+    req_headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Accept": "application/json",
+        "User-Agent": "Craftland-Control-Center/1.0",
+    }
+    req_headers.update(headers or {})
+    data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if data is not None:
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        body = response.read()
+        return json.loads(body.decode("utf-8")) if body else None
+
+
+def _load_supabase_accounts():
+    rows = []
+    start = 0
+    page_size = 1000
+    while True:
+        page = _supabase_request(
+            "GET",
+            urllib.parse.urlencode({"select": "account_data", "order": "uid.asc"}),
+            headers={"Range-Unit": "items", "Range": f"{start}-{start + page_size - 1}"},
+        ) or []
+        rows.extend(row.get("account_data") for row in page if isinstance(row, dict) and isinstance(row.get("account_data"), dict))
+        if len(page) < page_size:
+            return rows
+        start += page_size
+
+
+def _upsert_supabase_accounts(accounts):
+    if not SUPABASE_ENABLED or not accounts:
+        return
+    for start in range(0, len(accounts), 500):
+        batch = accounts[start:start + 500]
+        payload = [{"uid": str(a["uid"]), "account_data": a} for a in batch]
+        _supabase_request(
+            "POST",
+            urllib.parse.urlencode({"on_conflict": "uid"}),
+            payload,
+            {"Prefer": "resolution=merge-duplicates,return=minimal"},
+        )
+
+
+def _delete_supabase_accounts(uids=None, all_rows=False):
+    if not SUPABASE_ENABLED:
+        return
+    if all_rows:
+        _supabase_request("DELETE", "uid=not.is.null", headers={"Prefer": "return=minimal"})
+        return
+    values = list(dict.fromkeys(str(uid) for uid in (uids or []) if uid))
+    for start in range(0, len(values), 100):
+        batch = values[start:start + 100]
+        escaped = [json.dumps(uid, ensure_ascii=False) for uid in batch]
+        query = urllib.parse.urlencode({"uid": "in.(" + ",".join(escaped) + ")"})
+        _supabase_request("DELETE", query, headers={"Prefer": "return=minimal"})
 
 
 def normalize_account_entries(body):
@@ -285,9 +358,15 @@ class LauncherController:
         self.accounts_rev += 1
 
     def _load_default_accounts(self):
-        if os.path.exists(self.accounts_path):
-            try:
+        try:
+            if SUPABASE_ENABLED:
+                loaded = _load_supabase_accounts()
+                self.push_log(f"[+] Supabase account store connected · loaded {len(loaded)} accounts")
+            elif os.path.exists(self.accounts_path):
                 loaded = bulk_app.load_accounts(self.accounts_path)
+            else:
+                loaded = []
+            if loaded:
                 self.accounts = [
                     {
                         "uid": a["uid"],
@@ -305,8 +384,9 @@ class LauncherController:
                     for a in loaded
                 ]
                 self._rebuild_indices()
-            except Exception:
-                self.accounts = []
+        except Exception as exc:
+            self.accounts = []
+            self.push_log(f"[-] Account storage load failed: {str(exc)[:180]}")
 
     def push_log(self, raw_line: str):
         level = "info"
@@ -409,6 +489,10 @@ class LauncherController:
                 os.replace(_tmp, self.accounts_path)
             except Exception:
                 pass
+            try:
+                _delete_supabase_accounts([_uid])
+            except Exception as exc:
+                self.push_log(f"[-] Supabase delete sync failed: {str(exc)[:160]}")
 
     def purge_banned_accounts(self):
         """Pool se saare banned-status wale + banned_uids.json wale IDs hatao
@@ -435,6 +519,10 @@ class LauncherController:
                     json.dump(remaining, f, indent=2)
             except Exception:
                 pass
+            try:
+                _delete_supabase_accounts([a["uid"] for a in removed])
+            except Exception as exc:
+                self.push_log(f"[-] Supabase banned purge sync failed: {str(exc)[:160]}")
             self._mark_banned([str(a["uid"]) for a in removed])
             if self.state is not None:
                 try:
@@ -484,6 +572,7 @@ class LauncherController:
         skipped = 0
         skipped_banned = 0
         added_uids = []
+        added_rows = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -522,6 +611,11 @@ class LauncherController:
             merged.append(row)
             added += 1
             added_uids.append(uid)
+            added_rows.append(row)
+
+        # When Supabase is configured, do not acknowledge an upload until the
+        # new rows are safely stored in the database.
+        _upsert_supabase_accounts(added_rows)
 
         # Compact + atomic write: indent=2 se file 2x badi hoti thi aur
         # har chunk pe poora rewrite UI/disk dono ko slow karta tha.
@@ -880,6 +974,10 @@ class LauncherController:
                     json.dump([], _f)
             except Exception:
                 pass
+        try:
+            _delete_supabase_accounts(all_rows=True)
+        except Exception as exc:
+            self.push_log(f"[-] Supabase delete-all sync failed: {str(exc)[:160]}")
         self.push_log("[!] DELETE ALL: saari IDs hata di gayin")
         return len(uids)
 
@@ -1444,7 +1542,11 @@ class UIHandler(BaseHTTPRequestHandler):
             if not isinstance(entries, list):
                 self._send_json(400, {"ok": False, "error": "Expected a list of accounts"})
                 return
-            result = CONTROLLER.set_accounts(entries)
+            try:
+                result = CONTROLLER.set_accounts(entries)
+            except Exception as exc:
+                self._send_json(503, {"ok": False, "error": f"Account storage save failed: {str(exc)[:180]}"})
+                return
             # POWER: poora accounts list har chunk pe wapas nahi bhejte
             # (2631 IDs = 430KB per chunk waste). UI last me ek baar
             # refreshAccounts() karta hai.
@@ -1461,7 +1563,11 @@ class UIHandler(BaseHTTPRequestHandler):
             if not isinstance(entries, list):
                 self._send_json(400, {"ok": False, "message": "Expected a list of accounts"})
             else:
-                result = CONTROLLER.set_accounts(entries)
+                try:
+                    result = CONTROLLER.set_accounts(entries)
+                except Exception as exc:
+                    self._send_json(503, {"ok": False, "message": f"Account storage save failed: {str(exc)[:180]}"})
+                    return
                 self._send_json(200, {"ok": True, "added": result["added"], "skipped_duplicates": result["skipped"], "skipped_banned": result.get("skipped_banned", 0), "count": result["total"]})
         elif parsed.path == "/api/workshop-like":
             code = str(body.get("map_code") or body.get("code") or "").strip()
