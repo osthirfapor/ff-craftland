@@ -33,6 +33,21 @@ SUPABASE_TABLE = os.environ.get("SUPABASE_ACCOUNTS_TABLE", "craftland_accounts")
 if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
     raise RuntimeError("Set both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or leave both unset.")
 SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+FIREBASE_SERVICE_ACCOUNT = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+FIREBASE_COLLECTION = os.environ.get("FIREBASE_ACCOUNTS_COLLECTION", "craftland_accounts")
+FIREBASE_ENABLED = bool(FIREBASE_SERVICE_ACCOUNT)
+if FIREBASE_ENABLED and SUPABASE_ENABLED:
+    raise RuntimeError("Configure either Firebase or Supabase account storage, not both.")
+FIRESTORE_CLIENT = None
+if FIREBASE_ENABLED:
+    try:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+        _firebase_options = json.loads(FIREBASE_SERVICE_ACCOUNT)
+        _firebase_app = firebase_admin.initialize_app(credentials.Certificate(_firebase_options))
+        FIRESTORE_CLIENT = firestore.client(_firebase_app)
+    except Exception as exc:
+        raise RuntimeError(f"Firebase configuration failed: {str(exc)[:240]}") from exc
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
@@ -48,10 +63,11 @@ except Exception:
 
 AUTH_USER = os.environ.get("CRAFTLAND_USER", "admin")
 _ON_RAILWAY = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+_PUBLIC_DEPLOYMENT = os.environ.get("CRAFTLAND_PUBLIC", "0") == "1"
 AUTH_PASS = os.environ.get("CRAFTLAND_PASS", "")
 if not AUTH_PASS:
-    if _ON_RAILWAY:
-        raise RuntimeError("Set CRAFTLAND_PASS in Railway Variables before starting the public service.")
+    if _ON_RAILWAY or _PUBLIC_DEPLOYMENT:
+        raise RuntimeError("Set CRAFTLAND_PASS before starting a public service.")
     AUTH_PASS = "craftland123"
 ACTIVE_TOKENS: set[str] = set()
 
@@ -225,6 +241,47 @@ def _delete_supabase_accounts(uids=None, all_rows=False):
         _supabase_request("DELETE", query, headers={"Prefer": "return=minimal"})
 
 
+def _load_firebase_accounts():
+    if not FIREBASE_ENABLED or FIRESTORE_CLIENT is None:
+        return []
+    return [doc.to_dict() for doc in FIRESTORE_CLIENT.collection(FIREBASE_COLLECTION).stream()
+            if isinstance(doc.to_dict(), dict)]
+
+
+def _upsert_firebase_accounts(accounts):
+    if not FIREBASE_ENABLED or not accounts:
+        return
+    for start in range(0, len(accounts), 400):
+        batch = FIRESTORE_CLIENT.batch()
+        for account in accounts[start:start + 400]:
+            uid = str(account["uid"])
+            if not uid or "/" in uid:
+                raise RuntimeError("Firebase account UID cannot be empty or contain '/'.")
+            ref = FIRESTORE_CLIENT.collection(FIREBASE_COLLECTION).document(uid)
+            batch.set(ref, account, merge=True)
+        batch.commit()
+
+
+def _delete_firebase_accounts(uids=None, all_rows=False):
+    if not FIREBASE_ENABLED or FIRESTORE_CLIENT is None:
+        return
+    collection = FIRESTORE_CLIENT.collection(FIREBASE_COLLECTION)
+    refs = (doc.reference for doc in collection.stream()) if all_rows else (
+        collection.document(str(uid)) for uid in dict.fromkeys(str(x) for x in (uids or []) if x)
+    )
+    batch = FIRESTORE_CLIENT.batch()
+    count = 0
+    for ref in refs:
+        batch.delete(ref)
+        count += 1
+        if count == 400:
+            batch.commit()
+            batch = FIRESTORE_CLIENT.batch()
+            count = 0
+    if count:
+        batch.commit()
+
+
 def normalize_account_entries(body):
     """Bulk upload ke saare common JSON shapes ko entries list me badle:
     [..] array, {accounts/data/users/...:[..]} wrapper, {uid:password} map,
@@ -381,7 +438,10 @@ class LauncherController:
 
     def _load_default_accounts(self):
         try:
-            if SUPABASE_ENABLED:
+            if FIREBASE_ENABLED:
+                loaded = _load_firebase_accounts()
+                self.push_log(f"[+] Firebase Firestore account store connected · loaded {len(loaded)} accounts")
+            elif SUPABASE_ENABLED:
                 try:
                     loaded = _load_supabase_accounts()
                     self.push_log(f"[+] Supabase account store connected · loaded {len(loaded)} accounts")
@@ -518,6 +578,7 @@ class LauncherController:
             except Exception:
                 pass
             try:
+                _delete_firebase_accounts([_uid])
                 _delete_supabase_accounts([_uid])
             except Exception as exc:
                 self.push_log(f"[-] Supabase delete sync failed: {str(exc)[:160]}")
@@ -548,6 +609,7 @@ class LauncherController:
             except Exception:
                 pass
             try:
+                _delete_firebase_accounts([a["uid"] for a in removed])
                 _delete_supabase_accounts([a["uid"] for a in removed])
             except Exception as exc:
                 self.push_log(f"[-] Supabase banned purge sync failed: {str(exc)[:160]}")
@@ -644,6 +706,7 @@ class LauncherController:
         # Keep Supabase as the primary store. On a table-privilege denial,
         # switch to the persistent local file store so upload chunks can finish.
         try:
+            _upsert_firebase_accounts(added_rows)
             _upsert_supabase_accounts(added_rows)
         except RuntimeError as exc:
             if not _fallback_from_supabase_permission_error(exc):
@@ -1008,6 +1071,7 @@ class LauncherController:
             except Exception:
                 pass
         try:
+            _delete_firebase_accounts(all_rows=True)
             _delete_supabase_accounts(all_rows=True)
         except Exception as exc:
             self.push_log(f"[-] Supabase delete-all sync failed: {str(exc)[:160]}")
@@ -1697,7 +1761,7 @@ def main():
     server = ReusableThreadingHTTPServer((args.host, args.port), UIHandler)
     local_ip = get_local_ip()
     print(f"[+] Environment: {env} | uvloop: {'ON' if HAS_UVLOOP else 'OFF'}")
-    print(f"[+] Login: {AUTH_USER} / {AUTH_PASS}")
+    print(f"[+] Login username: {AUTH_USER}")
     print(f"[+] Local URL:   http://127.0.0.1:{args.port}")
     if args.host == "0.0.0.0":
         print(f"[+] Network URL: http://{local_ip}:{args.port}")
