@@ -8,3 +8,8 @@ create table if not exists public.craftland_accounts (
 );
 
 alter table public.craftland_accounts enable row level security;
+
+-- The Railway server uses the service_role key for persistence. RLS bypass
+-- does not grant SQL table privileges, so grant the operations used by the
+-- app explicitly (load, upsert, and delete accounts).
+grant select, insert, update, delete on table public.craftland_accounts to service_role;
