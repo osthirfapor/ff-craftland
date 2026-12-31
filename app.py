@@ -46,6 +46,7 @@ from protocol import (
 # Packet-level hex dumps OFF by default (clean terminal). Enable with
 # CRAFTLAND_PKT=1 (ya --packets) jab wire-level debug chahiye ho.
 PKT_DEBUG = os.environ.get("CRAFTLAND_PKT", "") == "1"
+VERBOSE_LOG = os.environ.get("CRAFTLAND_VERBOSE", "0") == "1"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -254,8 +255,9 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
             err(f"[{uid}] login failed: {e}")
         return None
 
-    ok(f"account={s['acc_id']} nick={s['nickname']!r} region={s['region']}")
-    info(f"TCP target: {s['host']}:{s['port']}")
+    if VERBOSE_LOG:
+        ok(f"account={s['acc_id']} nick={s['nickname']!r} region={s['region']}")
+        info(f"TCP target: {s['host']}:{s['port']}")
 
     try:
         reader, writer = await asyncio.wait_for(
@@ -266,7 +268,8 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
         err(f"TCP connect failed: {e}")
         return None
 
-    ok("TCP connected")
+    if VERBOSE_LOG:
+        ok("TCP connected")
     fr = FrameReader(reader)
     stop = asyncio.Event()
     bt = None
@@ -281,7 +284,8 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
         kts = int(s["kts"])
         auth = tcp_auth_header(s["acc_id"], s["region"], kts, enc)
         writer.write(auth); await writer.drain()
-        ok(f"AUTH sent ({len(auth)}B)")
+        if VERBOSE_LOG:
+            ok(f"AUTH sent ({len(auth)}B)")
         bt = asyncio.create_task(tcp_heartbeat(writer, stop, s, TCP_HEARTBEAT))
 
         t0 = time.time()
@@ -290,7 +294,7 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
             if f:
                 if PKT_DEBUG:
                     info(f"RX {f[0].hex()} {len(f[1])}B body={f[1].hex()}")
-                else:
+                elif VERBOSE_LOG:
                     info(f"RX {f[0].hex()} {len(f[1])}B")
             elif reader.at_eof():
                 err("server closed after AUTH")
@@ -301,14 +305,16 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
              + _fb(2, _fv(1, 3) + _fs(2, client_build_id()) + _fv(3, 2) + _fv(4, 1)))
         writer.write(tcp_frame("1d14", c, s["key"], s["iv"]))
         await writer.drain()
-        ok("1d14 sent")
+        if VERBOSE_LOG:
+            ok("1d14 sent")
         await asyncio.sleep(TCP_PRELOAD_DELAY)
 
         # PRELOAD
         writer.write(tcp_frame(MATCH_OPCODE, bytes.fromhex(PRELOAD_HEX),
                                s["key"], s["iv"]))
         await writer.drain()
-        ok(f"preload sent ({MATCH_OPCODE}/{PRELOAD_HEX})")
+        if VERBOSE_LOG:
+            ok(f"preload sent ({MATCH_OPCODE}/{PRELOAD_HEX})")
 
         pre_deadline = time.time() + PRELOAD_WAIT
         while time.time() < pre_deadline:
@@ -325,18 +331,21 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
                 continue
             tree = parse_proto(payload)
             f4 = _first(tree, 4)
-            info(f"0e00 field4={f4} len={len(payload)}")
+            if VERBOSE_LOG:
+                info(f"0e00 field4={f4} len={len(payload)}")
             if to_int(f4) == 32:
-                ok("preload ack received")
+                if VERBOSE_LOG:
+                    ok("preload ack received")
                 break
 
         # MATCH-START
-        ok(f"sending MATCH-START ({len(raw_match_start)}B)")
+        if VERBOSE_LOG:
+            ok(f"sending MATCH-START ({len(raw_match_start)}B)")
         writer.write(tcp_frame(MATCH_OPCODE, raw_match_start, s["key"], s["iv"]))
         await writer.drain()
-        ok("MATCH-START sent")
-
-        info(f"waiting ≤{MATCH_WAIT}s for UDP server…")
+        if VERBOSE_LOG:
+            ok("MATCH-START sent")
+            info(f"waiting ≤{MATCH_WAIT}s for UDP server…")
         deadline = time.time() + MATCH_WAIT
         while time.time() < deadline:
             f = await fr.next_frame(timeout=1.0)
@@ -353,7 +362,8 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
 
             tree = parse_proto(payload)
             f4 = _first(tree, 4)
-            info(f"0e00 field4={f4} len={len(payload)}")
+            if VERBOSE_LOG:
+                info(f"0e00 field4={f4} len={len(payload)}")
 
             if to_int(f4) == 16:
                 inner = _first(tree, 5)
@@ -368,11 +378,12 @@ async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
                         room_name = to_str(_first(inner, 20))
                         mask = _resolve_mask(to_str(_first(inner, 42)))
 
-                        ok(f"UDP server: {udp}")
-                        ok(f"UDP key   : {udp_key}")
-                        ok(f"mask      : {mask}")
-                        ok(f"match_id  : {match_id}")
-                        ok(f"room_code : {room_code!r}")
+                        if VERBOSE_LOG:
+                            ok(f"UDP server: {udp}")
+                            ok(f"UDP key   : {udp_key}")
+                            ok(f"mask      : {mask}")
+                            ok(f"match_id  : {match_id}")
+                            ok(f"room_code : {room_code!r}")
 
                         result = {
                             "udp_server": udp,
@@ -530,8 +541,9 @@ class MatchSession:
             self.join_confirmed.set()
             return
 
-        info(f"{self.tag} M#{self.uid} UDP → {self.udp_server} "
-             f"(match_id={match_id})")
+        if VERBOSE_LOG:
+            info(f"{self.tag} M#{self.uid} UDP → {self.udp_server} "
+                 f"(match_id={match_id})")
 
         # ── per-match state ──
         recv_orders = set()
@@ -770,7 +782,7 @@ class MatchSession:
                     if time.time() - last_rx[0] > 300:
                         warn(f"{self.tag} M#{self.uid} 300s se koi packet nahi — server gaya lagta hai, session ends")
                         break
-                    if time.time() - last_report > 30:
+                    if VERBOSE_LOG and time.time() - last_report > 30:
                         el = time.time() - t_ping_base[0]
                         info(f"{self.tag} M#{self.uid} t+{el:.0f}s "
                              f"rx={rx_n[0]} ping={ping_n[0]} ack={ack_n[0]}")
@@ -993,10 +1005,11 @@ async def run_account(*, idx: int, total: int, uid: str, pwd: str,
         session = None
         committed = False
 
-        print()
-        print(f"{'─' * 70}")
-        print(f"  {tag} iter {iteration} · {state.summary()}")
-        print(f"{'─' * 70}", flush=True)
+        if VERBOSE_LOG:
+            print()
+            print(f"{'─' * 70}")
+            print(f"  {tag} iter {iteration} · {state.summary()}")
+            print(f"{'─' * 70}", flush=True)
 
         try:
             if iteration == 1 and total > 20:
@@ -1059,7 +1072,8 @@ async def run_account(*, idx: int, total: int, uid: str, pwd: str,
                 ok(f"{tag} map round complete ({completed_iters}/{max_iterations})")
                 break
             _delay = max(0.5, float(rejoin_delay or 3.0))
-            info(f"{tag} session khatam — {_delay:g}s me wapas join karega (selected delay)")
+            if VERBOSE_LOG:
+                info(f"{tag} session khatam — {_delay:g}s me wapas join karega (selected delay)")
             await sleep_with_stop(_delay, state.stop)
 
         except asyncio.CancelledError:
