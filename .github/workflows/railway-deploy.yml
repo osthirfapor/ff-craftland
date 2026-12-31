@@ -15,7 +15,7 @@ jobs:
           RAILWAY_DEPLOY_HOOK: ${{ secrets.RAILWAY_DEPLOY_HOOK }}
         run: |
           if [ -z "$RAILWAY_DEPLOY_HOOK" ]; then
-            echo "Repository secret RAILWAY_DEPLOY_HOOK is not configured." >&2
-            exit 1
+            echo "RAILWAY_DEPLOY_HOOK is not configured; Railway's connected GitHub source will deploy this push."
+            exit 0
           fi
           curl --fail --silent --show-error -X POST "$RAILWAY_DEPLOY_HOOK"
