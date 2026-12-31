@@ -1889,7 +1889,7 @@
     const PAGE_SIZE = 30;
     const isMobile = window.innerWidth < 768;
     const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let authToken = ''; try { localStorage.removeItem('craftland_token'); } catch (e) {}
+    let authToken = ''; try { authToken = localStorage.getItem('craftland_token') || ''; } catch (e) {}
     let ecoMode = isMobile;
     let threeInited = false;
     let accounts = [];
@@ -2821,6 +2821,27 @@
           requestAnimationFrame(loop);
         };
         loop();
+      }
+
+      // Keep the login session across page refreshes. Validate the saved token
+      // before revealing account data; a network hiccup should not erase it.
+      if (authToken) {
+        fetch('/api/status', { headers: { 'X-Auth-Token': authToken } })
+          .then(resp => {
+            if (resp.status === 401) {
+              authToken = '';
+              try { localStorage.removeItem('craftland_token'); } catch (e) {}
+              return;
+            }
+            if (!resp.ok) return;
+            $('home-screen').classList.add('hidden');
+            $('login-screen').classList.add('hidden');
+            $('app-shell').classList.remove('hidden');
+            document.querySelectorAll('#app-shell [data-reveal]').forEach(el => el.classList.add('is-visible'));
+            refreshAccounts();
+            poll();
+          })
+          .catch(() => {});
       }
 
       setInterval(poll, 1200);

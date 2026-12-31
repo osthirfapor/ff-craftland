@@ -9,6 +9,8 @@
 5. Set `CRAFTLAND_USER` and `CRAFTLAND_PASS` in Railway Variables to private, strong values. Do not use the sample password.
 6. Generate a public Railway domain in the service's Networking settings.
 
+Uploads are written to `CRAFTLAND_DATA_DIR/accounts.json`. The app now keeps uploaded accounts by default instead of automatically deleting accounts rejected by the external JWT check. For data to survive Railway redeploys, the `/data` Volume and `CRAFTLAND_DATA_DIR=/data` setting above are required.
+
 After setup, run `update_github.bat` to commit and push changes. Railway deploys pushes automatically when its GitHub service is connected.
 
 The `.gitignore` excludes `accounts.json`, `proxies.txt`, and runtime data so credentials and account lists are not uploaded. Upload account data through the app after the `/data` volume is mounted.

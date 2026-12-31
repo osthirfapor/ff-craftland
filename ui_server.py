@@ -57,8 +57,9 @@ def _env_int(name: str, default: int) -> int:
 JWT_CHECK_THREADS = max(1, _env_int("CRAFTLAND_JWT_THREADS", 64))
 # JWT API call ka timeout (seconds) — pehle 25 tha, slow uploads ka reason.
 JWT_API_TIMEOUT = max(5, _env_int("CRAFTLAND_JWT_TIMEOUT", 12))
-# 0 karo to upload ke baad auto JWT check band (IDs turant reh jayengi).
-JWT_AUTOCHECK = os.environ.get("CRAFTLAND_JWT_AUTOCHECK", "1") != "0"
+# Opt in to the destructive auto-check explicitly. By default, uploads stay
+# saved until the user chooses to run a check from the UI.
+JWT_AUTOCHECK = os.environ.get("CRAFTLAND_JWT_AUTOCHECK", "0") == "1"
 # Manual JWT scan max threads.
 SCAN_MAX_THREADS = max(1, _env_int("CRAFTLAND_SCAN_MAX_THREADS", 200))
 UID_TOKEN_RE = re.compile(r"\b(\d{6,14})\b|\[([A-Za-z0-9]{4,12})(?:#|\])")
