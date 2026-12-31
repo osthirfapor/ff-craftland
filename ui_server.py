@@ -158,9 +158,17 @@ def _supabase_request(method, query="", payload=None, headers=None):
     if data is not None:
         req_headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as response:
-        body = response.read()
-        return json.loads(body.decode("utf-8")) if body else None
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            body = response.read()
+            return json.loads(body.decode("utf-8")) if body else None
+    except urllib.error.HTTPError as exc:
+        # Keep the response body so storage failures report PostgREST's actual
+        # reason (bad key, missing table, or permissions) instead of only 403.
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        if len(detail) > 320:
+            detail = detail[:320]
+        raise RuntimeError(f"Supabase HTTP {exc.code}: {detail or exc.reason}") from exc
 
 
 def _load_supabase_accounts():
