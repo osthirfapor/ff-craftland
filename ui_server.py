@@ -41,7 +41,12 @@ except Exception:
     HAS_UVLOOP = False
 
 AUTH_USER = os.environ.get("CRAFTLAND_USER", "admin")
-AUTH_PASS = os.environ.get("CRAFTLAND_PASS", "craftland123")
+_ON_RAILWAY = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+AUTH_PASS = os.environ.get("CRAFTLAND_PASS", "")
+if not AUTH_PASS:
+    if _ON_RAILWAY:
+        raise RuntimeError("Set CRAFTLAND_PASS in Railway Variables before starting the public service.")
+    AUTH_PASS = "craftland123"
 ACTIVE_TOKENS: set[str] = set()
 
 

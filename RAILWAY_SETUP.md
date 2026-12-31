@@ -6,7 +6,7 @@
 2. Open Command Prompt in this project folder and run the commands shown by `update_github.bat` on its first run, replacing `YOUR_GITHUB_REPOSITORY_URL` with your repository URL. Sign in to GitHub when Git prompts you.
 3. In Railway, create a project from that GitHub repository. Railway detects `railway.json` and starts the web server on its assigned port.
 4. In Railway service settings, add a Volume mounted at `/data`. Set `CRAFTLAND_DATA_DIR=/data` in Variables. This keeps uploaded accounts and counters across redeploys.
-5. Set `CRAFTLAND_USER` and `CRAFTLAND_PASS` in Railway Variables to private, strong values. Do not use the sample password.
+5. Set `CRAFTLAND_USER` and `CRAFTLAND_PASS` in Railway Variables to private, strong values. The server will not start on Railway until `CRAFTLAND_PASS` is set.
 6. Generate a public Railway domain in the service's Networking settings.
 
 Uploads are written to `CRAFTLAND_DATA_DIR/accounts.json`. The app now keeps uploaded accounts by default instead of automatically deleting accounts rejected by the external JWT check. For data to survive Railway redeploys, the `/data` Volume and `CRAFTLAND_DATA_DIR=/data` setting above are required.
