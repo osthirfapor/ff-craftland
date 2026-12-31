@@ -145,10 +145,14 @@ def _supabase_request(method, query="", payload=None, headers=None):
         url += "?" + query
     req_headers = {
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Accept": "application/json",
         "User-Agent": "Craftland-Control-Center/1.0",
     }
+    # New Supabase secret keys (sb_secret_...) are API keys, not JWTs.
+    # Sending one as a Bearer token makes PostgREST reject the request (403).
+    # Legacy service_role keys are JWTs and still belong in Authorization.
+    if not SUPABASE_SERVICE_ROLE_KEY.startswith("sb_secret_"):
+        req_headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
     req_headers.update(headers or {})
     data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if data is not None:
