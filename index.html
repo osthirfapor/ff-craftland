@@ -1898,6 +1898,7 @@
     let idSearch = '';
     let page = 1;
     let lastAccountsRev = 0;
+    let accountsFetchSeq = 0;
     let logSeq = 0;
     let allLogs = [];
     let autoSelectDone = false;
@@ -2170,18 +2171,27 @@
 
     async function refreshAccounts() {
       if (!authToken) return;
+      const fetchSeq = ++accountsFetchSeq;
       const resp = await apiFetch('/api/accounts').catch(() => null);
-      if (!resp) return;
+      if (!resp || fetchSeq !== accountsFetchSeq) return;
       if (resp.status === 401) { forceLogout(); return; }
       const r = await resp.json().catch(() => null);
-      if (!r) return;
-      accounts = r.accounts || [];
+      if (!r || fetchSeq !== accountsFetchSeq) return;
+      const previousUids = new Set(accounts.map(a => String(a.uid)));
+      accounts = Array.isArray(r.accounts) ? r.accounts : [];
+      const currentUids = new Set(accounts.map(a => String(a.uid)));
+      for (const uid of selectedSet) if (!currentUids.has(String(uid))) selectedSet.delete(uid);
       lastAccountsRev = r.rev || 0;
       if (!autoSelectDone) {
         accounts.forEach(a => { if (a.status !== 'banned') selectedSet.add(a.uid); });
         autoSelectDone = true;
         const note = $('auto-select-note');
         if (note) note.textContent = `\u2022 Auto-selected ${selectedSet.size} IDs`;
+      } else {
+        // Accounts added while polling/upload was active should be selected too.
+        accounts.forEach(a => {
+          if (!previousUids.has(String(a.uid)) && a.status !== 'banned') selectedSet.add(a.uid);
+        });
       }
       const ct = $('cnt-total'); if (ct) ct.textContent = accounts.length;
       renderFleet();
