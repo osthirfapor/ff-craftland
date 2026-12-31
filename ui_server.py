@@ -171,6 +171,16 @@ def _supabase_request(method, query="", payload=None, headers=None):
         raise RuntimeError(f"Supabase HTTP {exc.code}: {detail or exc.reason}") from exc
 
 
+def _fallback_from_supabase_permission_error(exc):
+    """Use the persistent local store when PostgREST denies table privileges."""
+    global SUPABASE_ENABLED
+    message = str(exc)
+    if "Supabase HTTP 403" not in message or '"code":"42501"' not in message:
+        return False
+    SUPABASE_ENABLED = False
+    return True
+
+
 def _load_supabase_accounts():
     rows = []
     start = 0
@@ -372,8 +382,14 @@ class LauncherController:
     def _load_default_accounts(self):
         try:
             if SUPABASE_ENABLED:
-                loaded = _load_supabase_accounts()
-                self.push_log(f"[+] Supabase account store connected · loaded {len(loaded)} accounts")
+                try:
+                    loaded = _load_supabase_accounts()
+                    self.push_log(f"[+] Supabase account store connected · loaded {len(loaded)} accounts")
+                except RuntimeError as exc:
+                    if not _fallback_from_supabase_permission_error(exc):
+                        raise
+                    loaded = bulk_app.load_accounts(self.accounts_path) if os.path.exists(self.accounts_path) else []
+                    self.push_log("[!] Supabase table permission denied; using the local account file. Mount Railway Volume at /data and set CRAFTLAND_DATA_DIR=/data for persistence.")
             elif os.path.exists(self.accounts_path):
                 loaded = bulk_app.load_accounts(self.accounts_path)
             else:
@@ -625,9 +641,14 @@ class LauncherController:
             added_uids.append(uid)
             added_rows.append(row)
 
-        # When Supabase is configured, do not acknowledge an upload until the
-        # new rows are safely stored in the database.
-        _upsert_supabase_accounts(added_rows)
+        # Keep Supabase as the primary store. On a table-privilege denial,
+        # switch to the persistent local file store so upload chunks can finish.
+        try:
+            _upsert_supabase_accounts(added_rows)
+        except RuntimeError as exc:
+            if not _fallback_from_supabase_permission_error(exc):
+                raise
+            self.push_log("[!] Supabase table permission denied; saving this upload to the local account file. Mount Railway Volume at /data and set CRAFTLAND_DATA_DIR=/data for persistence.")
 
         # Compact + atomic write: indent=2 se file 2x badi hoti thi aur
         # har chunk pe poora rewrite UI/disk dono ko slow karta tha.
