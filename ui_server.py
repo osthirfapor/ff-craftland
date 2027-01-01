@@ -1443,7 +1443,8 @@ class LauncherController:
                     account = self.uid_index.get(uid_s)
                     if account and account.get("status") != status:
                         account["status"] = status
-                        self.accounts_rev += 1
+                        if status in ("off", "banned"):
+                            self.accounts_rev += 1
                     if status == "in_match" and code:
                         st = self.map_stats.setdefault(code, {"joined": 0, "active": 0, "likes": 0, "rounds": 0, "started_at": None})
                         if self._uid_active_map.get(uid_s) != code:
@@ -1535,60 +1536,79 @@ class LauncherController:
                             raw_cache[norm] = await asyncio.to_thread(bulk_app.phase1_build_match_start, code_item)
                         return raw_cache[norm]
 
-                async def run_account_pipeline(idx, acc):
-                    pos = 0
-                    while not self._stop_requested and not self.state.stop.is_set():
-                        if acc["uid"] in self.state.dead_uids:
-                            _set_account_status(acc["uid"], "off")
-                            break
-                        with self.lock:
-                            q = list(self.map_queue)
-                            loop_on = self.map_loop
-                        if not q:
-                            break
-                        if pos >= len(q):
-                            if not loop_on:
-                                break
-                            pos = 0
-                        code_item = q[pos]
-                        map_pos = pos + 1
-                        with self.lock:
-                            self.map_code = code_item
-                            self.map_index = map_pos
-                        raw = await get_raw(code_item)
-                        self.raw_match_start = raw
-                        await bulk_app.run_account(
-                            idx=idx,
-                            total=len(accounts_copy),
-                            uid=acc["uid"],
-                            pwd=acc["password"],
-                            raw_match_start=raw,
-                            rejoin_delay=self.rejoin_delay,
-                            state=self.state,
-                            lifetime=self.lifetime,
-                            map_code=code_item,
-                            max_iterations=1,
-                            status_callback=_set_account_status,
-                            round_callback=_on_round_done,
-                        )
-                        if self._stop_requested or self.state.stop.is_set():
-                            break
-                        with self.lock:
-                            q_after = list(self.map_queue)
-                        if code_item in q_after:
-                            pos = q_after.index(code_item) + 1
-                        else:
-                            pos += 1
-
-                tasks = []
+                work_q = asyncio.PriorityQueue()
                 for i, acc in enumerate(accounts_copy, 1):
-                    _t = asyncio.create_task(run_account_pipeline(i, acc))
-                    self.account_tasks[acc["uid"]] = _t
-                    def _account_done(done, u=acc["uid"]):
-                        with self.lock:
-                            self.account_tasks.pop(u, None)
-                    _t.add_done_callback(_account_done)
-                    tasks.append(_t)
+                    work_q.put_nowait((0, 0, i, 0, acc))
+
+                worker_count = min(len(accounts_copy), max(1, _env_int("CRAFTLAND_WORKERS", 500)))
+                active_workers = worker_count
+
+                async def pipeline_worker():
+                    nonlocal active_workers
+                    try:
+                        while not self._stop_requested and not self.state.stop.is_set():
+                            try:
+                                cycle, _neg_pos, idx, pos, acc = work_q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                if active_workers <= 1:
+                                    break
+                                try:
+                                    cycle, _neg_pos, idx, pos, acc = await asyncio.wait_for(work_q.get(), timeout=1.0)
+                                except asyncio.TimeoutError:
+                                    if work_q.empty():
+                                        break
+                                    continue
+
+                            try:
+                                if acc["uid"] in self.state.dead_uids:
+                                    _set_account_status(acc["uid"], "off")
+                                    continue
+                                with self.lock:
+                                    q = list(self.map_queue)
+                                    loop_on = self.map_loop
+                                if not q:
+                                    continue
+                                if pos >= len(q):
+                                    if not loop_on:
+                                        continue
+                                    pos = 0
+                                    cycle += 1
+                                code_item = q[pos]
+                                map_pos = pos + 1
+                                with self.lock:
+                                    self.map_code = code_item
+                                    self.map_index = map_pos
+                                raw = await get_raw(code_item)
+                                self.raw_match_start = raw
+                                await bulk_app.run_account(
+                                    idx=idx,
+                                    total=len(accounts_copy),
+                                    uid=acc["uid"],
+                                    pwd=acc["password"],
+                                    raw_match_start=raw,
+                                    rejoin_delay=self.rejoin_delay,
+                                    state=self.state,
+                                    lifetime=self.lifetime,
+                                    map_code=code_item,
+                                    max_iterations=1,
+                                    status_callback=_set_account_status,
+                                    round_callback=_on_round_done,
+                                )
+                                if not self._stop_requested and not self.state.stop.is_set() and acc["uid"] not in self.state.dead_uids:
+                                    with self.lock:
+                                        q_after = list(self.map_queue)
+                                        loop_after = self.map_loop
+                                    next_pos = (q_after.index(code_item) + 1) if code_item in q_after else (pos + 1)
+                                    if next_pos < len(q_after):
+                                        work_q.put_nowait((cycle, -next_pos, idx, next_pos, acc))
+                                    elif loop_after:
+                                        work_q.put_nowait((cycle + 1, 0, idx, 0, acc))
+                            finally:
+                                work_q.task_done()
+                    finally:
+                        active_workers -= 1
+
+                tasks = [asyncio.create_task(pipeline_worker()) for _ in range(worker_count)]
                 with self.lock:
                     self.task = asyncio.gather(*tasks, return_exceptions=True)
                 await self.task
@@ -1803,7 +1823,7 @@ class UIHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         last_signature = signature
                         last_status_sent = now
-                    time.sleep(0.25)
+                    time.sleep(0.5)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
         elif parsed.path == "/api/status":

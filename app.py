@@ -85,9 +85,9 @@ class GlobalState:
         # POWERFULL: default 0 = unlimited (saare accounts ek saath login).
         # Throttle karna ho to CRAFTLAND_PARALLEL_LOGINS=50 set karo.
         try:
-            _pl = int(os.environ.get("CRAFTLAND_PARALLEL_LOGINS", "40"))
+            _pl = int(os.environ.get("CRAFTLAND_PARALLEL_LOGINS", "200"))
         except ValueError:
-            _pl = 40
+            _pl = 200
         self.login_sem = _LoginSlot(_pl)
         # 2x MajorLogin failed par controller is ID ko delete mark karta
         # hai — run_account loop is set me UID dekh ke ruk jata hai.
@@ -228,13 +228,21 @@ def phase1_build_match_start(map_code: str) -> bytes:
 #             (TCP is closed before return; only UDP info kept)
 # ═══════════════════════════════════════════════════════════════════════
 
+try:
+    _LOGIN_WORKERS = max(16, int(os.environ.get("CRAFTLAND_LOGIN_WORKERS", "200")))
+except ValueError:
+    _LOGIN_WORKERS = 200
+_LOGIN_EXECUTOR = ThreadPoolExecutor(max_workers=_LOGIN_WORKERS, thread_name_prefix="login")
+
+
 async def phase2_send_and_wait(uid: str, pwd: str, raw_match_start: bytes,
                                region: str = None):
     _proxy = None
     try:
         from protocol import proxy_for
         _proxy = proxy_for(uid)
-        s = await asyncio.to_thread(login, uid, pwd, region, _proxy)
+        loop = asyncio.get_running_loop()
+        s = await loop.run_in_executor(_LOGIN_EXECUTOR, login, uid, pwd, region, _proxy)
     except Exception as e:
         _em = str(e).lower()
         if _proxy and ("407" in _em or "proxy" in _em or "tunnel" in _em):
@@ -1025,7 +1033,7 @@ async def run_account(*, idx: int, total: int, uid: str, pwd: str,
 
         try:
             if iteration == 1 and total > 20:
-                await sleep_with_stop(min(1.5, (idx % 30) * 0.05), state.stop)
+                await sleep_with_stop(min(0.5, (idx % 20) * 0.025), state.stop)
             async with state.login_sem:
                 match = await phase2_send_and_wait(uid, pwd, raw_match_start,
                                                    region)
