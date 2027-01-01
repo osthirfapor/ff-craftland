@@ -7,6 +7,8 @@ accounts.json
 proxies.txt
 banned_uids.json
 likes_stats.json
+map_account_counts.json
+map_used_uids.json
 maps_progress.json
 20MATCHES_IDS.json
 maps_run.log
