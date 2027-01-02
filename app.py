@@ -119,12 +119,13 @@ class GlobalState:
         # karne par mass "login failed" aata tha, isse queue smooth chalti hai.
         # Default: every account logs in at once (full parallel). Set
         # CRAFTLAND_PARALLEL_LOGINS=5 to bring back the old antiban throttle.
-        # POWERFULL: default 0 = unlimited (saare accounts ek saath login).
+        # Default supports higher parallel throughput; lower this only when
+        # the remote service starts throttling logins.
         # Throttle karna ho to CRAFTLAND_PARALLEL_LOGINS=50 set karo.
         try:
-            _pl = int(os.environ.get("CRAFTLAND_PARALLEL_LOGINS", "40"))
+            _pl = int(os.environ.get("CRAFTLAND_PARALLEL_LOGINS", "100"))
         except ValueError:
-            _pl = 40
+            _pl = 100
         self.login_sem = _LoginSlot(_pl)
         # 2x MajorLogin failed par controller is ID ko delete mark karta
         # hai — run_account loop is set me UID dekh ke ruk jata hai.
@@ -284,9 +285,9 @@ def phase1_build_match_start(map_code: str) -> bytes:
 # ═══════════════════════════════════════════════════════════════════════
 
 try:
-    _LOGIN_WORKERS = max(16, int(os.environ.get("CRAFTLAND_LOGIN_WORKERS", "50")))
+    _LOGIN_WORKERS = max(16, int(os.environ.get("CRAFTLAND_LOGIN_WORKERS", "150")))
 except ValueError:
-    _LOGIN_WORKERS = 50
+    _LOGIN_WORKERS = 150
 _LOGIN_EXECUTOR = ThreadPoolExecutor(max_workers=_LOGIN_WORKERS, thread_name_prefix="login")
 
 

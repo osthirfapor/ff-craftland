@@ -27,11 +27,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("CRAFTLAND_DATA_DIR", BASE_DIR)
 os.makedirs(DATA_DIR, exist_ok=True)
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 SUPABASE_TABLE = os.environ.get("SUPABASE_ACCOUNTS_TABLE", "craftland_accounts")
 if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
-    raise RuntimeError("Set both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or leave both unset.")
+    missing = "SUPABASE_SERVICE_ROLE_KEY" if SUPABASE_URL else "SUPABASE_URL"
+    print(
+        f"[config] {missing} is missing; disabling Supabase and using "
+        f"CRAFTLAND_DATA_DIR account-file storage. Set both Supabase "
+        f"variables to enable Supabase.",
+        file=sys.stderr,
+        flush=True,
+    )
+    SUPABASE_URL = ""
+    SUPABASE_SERVICE_ROLE_KEY = ""
 SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
 FIREBASE_SERVICE_ACCOUNT = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 FIREBASE_COLLECTION = os.environ.get("FIREBASE_ACCOUNTS_COLLECTION", "craftland_accounts")
