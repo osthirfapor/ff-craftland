@@ -1394,6 +1394,8 @@ class LauncherController:
                 "retry_avg": round(sum(self._uid_retry_counts.values()) / len(self._uid_retry_counts), 1) if self._uid_retry_counts else 0,
                 "retry_max": max(self._uid_retry_counts.values()) if self._uid_retry_counts else 0,
                 "retry_limit": 9,
+                "proxy_count": len(game_protocol._load_proxy_pool()),
+                "proxy_stats": game_protocol.proxy_stats(),
                 "blacklist_scan": dict(self.blacklist_scan),
                 "id_counts": counts,
                 "last_error": self.last_error,
@@ -1616,66 +1618,43 @@ class LauncherController:
                 if map_tot > 1 or (old_accs and not did_reset):
                     self.push_log(f"[MAP {map_pos}/{map_tot}] Starting #{code_item} · fresh={len(run_list)} · used={0 if did_reset else len(old_accs)} · {int(self.lifetime)}s")
 
-                # 3 batch waves per map: each wave tries 3x, then all off accounts
-                # become available together for the next wave (total 9 tries).
-                current_list = list(run_list)
-                for pass_no in range(1, 4):
-                    if not current_list or self._stop_requested or self.state.stop.is_set():
-                        break
-                    if pass_no > 1:
-                        with self.lock:
-                            for acc in current_list:
-                                a_obj = self.uid_index.get(str(acc["uid"]))
-                                if a_obj and a_obj.get("status") == "off":
-                                    a_obj["status"] = "available"
-                            self.accounts_rev += 1
-                        self.push_log(f"[MAP {map_pos}/{map_tot}] Wave {pass_no}/3: {len(current_list)} off IDs ekshathe available kore try hocche")
+                # Single parallel pass: failing accounts stay available and retry up to 9x
+                # immediately without waiting for in-match accounts to finish; only marked off at 9.
+                work_q = asyncio.Queue()
+                for i, acc in enumerate(run_list, 1):
+                    work_q.put_nowait((i, acc))
 
-                    work_q = asyncio.Queue()
-                    for i, acc in enumerate(current_list, 1):
-                        work_q.put_nowait((i, acc))
+                _w = _env_int("CRAFTLAND_WORKERS", 2500)
+                worker_count = len(run_list) if _w <= 0 else min(len(run_list), _w)
 
-                    _w = _env_int("CRAFTLAND_WORKERS", 2500)
-                    worker_count = len(current_list) if _w <= 0 else min(len(current_list), _w)
+                async def map_worker(total_len=len(run_list)):
+                    while not self._stop_requested and not self.state.stop.is_set():
+                        try:
+                            idx, acc = work_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        try:
+                            await bulk_app.run_account(
+                                idx=idx,
+                                total=total_len,
+                                uid=acc["uid"],
+                                pwd=acc["password"],
+                                raw_match_start=raw,
+                                rejoin_delay=self.rejoin_delay,
+                                state=self.state,
+                                lifetime=self.lifetime,
+                                map_code=code_item,
+                                max_iterations=iters,
+                                status_callback=_set_account_status,
+                                round_callback=_on_round_done,
+                            )
+                        finally:
+                            work_q.task_done()
 
-                    async def map_worker(total_len=len(current_list)):
-                        while not self._stop_requested and not self.state.stop.is_set():
-                            try:
-                                idx, acc = work_q.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
-                            try:
-                                await bulk_app.run_account(
-                                    idx=idx,
-                                    total=total_len,
-                                    uid=acc["uid"],
-                                    pwd=acc["password"],
-                                    raw_match_start=raw,
-                                    rejoin_delay=self.rejoin_delay,
-                                    state=self.state,
-                                    lifetime=self.lifetime,
-                                    map_code=code_item,
-                                    max_iterations=iters,
-                                    status_callback=_set_account_status,
-                                    round_callback=_on_round_done,
-                                )
-                            finally:
-                                work_q.task_done()
-
-                    tasks = [asyncio.create_task(map_worker()) for _ in range(worker_count)]
-                    with self.lock:
-                        self.task = asyncio.gather(*tasks, return_exceptions=True)
-                    await self.task
-
-                    if self._stop_requested or self.state.stop.is_set():
-                        break
-                    with self.lock:
-                        used_now = set(self.map_used_uids.get(norm_code, set()))
-                        dead_now = set(self.state.dead_uids)
-                        current_list = [
-                            a for a in run_list
-                            if str(a["uid"]) not in used_now and str(a["uid"]) not in dead_now
-                        ]
+                tasks = [asyncio.create_task(map_worker()) for _ in range(worker_count)]
+                with self.lock:
+                    self.task = asyncio.gather(*tasks, return_exceptions=True)
+                await self.task
                 with self.lock:
                     used_now = self.map_used_uids.get(norm_code, set())
                     if not self._stop_requested and len(used_now & active_uids) >= len(accounts_copy):
@@ -2059,6 +2038,62 @@ class UIHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/purge-banned":
             cnt = CONTROLLER.purge_banned_accounts()
             self._send_json(200, {"ok": True, "message": f"Banned purge: {cnt} IDs hata diye (pool + file dono se)", "count": cnt})
+        elif parsed.path == "/api/reset-used":
+            with CONTROLLER.lock:
+                CONTROLLER.map_used_uids = {}
+                CONTROLLER.map_account_counts = {}
+                CONTROLLER.map_accounts_done = 0
+                CONTROLLER.map_stats = {}
+                CONTROLLER._uid_retry_counts = {}
+            CONTROLLER._save_map_used_uids(force=True)
+            CONTROLLER._save_map_account_counts()
+            CONTROLLER.push_log("[i] Reset Used: all map used counts reset to 0 (likes kept)")
+            self._send_json(200, {"ok": True, "message": "All used counts reset to 0 (likes kept)"})
+        elif parsed.path == "/api/proxies/upload":
+            raw_text = str(body.get("text") or "")
+            new_items = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            px_path = os.path.join(BASE_DIR, "proxies.txt")
+            existing = []
+            if os.path.exists(px_path):
+                with open(px_path, encoding="utf-8", errors="ignore") as f:
+                    existing = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+            seen = set(existing)
+            merged = list(existing)
+            added = 0
+            skipped = 0
+            for item in new_items:
+                if item in seen:
+                    skipped += 1
+                else:
+                    seen.add(item)
+                    merged.append(item)
+                    added += 1
+            tmp = px_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(merged) + ("\n" if merged else ""))
+            os.replace(tmp, px_path)
+            game_protocol.reload_proxy_pool()
+            CONTROLLER.push_log(f"[+] Proxies imported: +{added} new · {skipped} duplicates skipped · total {len(merged)}")
+            self._send_json(200, {"ok": True, "added": added, "skipped": skipped, "total": len(merged), "message": f"Added {added} proxies ({skipped} duplicates skipped, total {len(merged)})"})
+        elif parsed.path == "/api/proxies/sort":
+            def _run_proxy_sort():
+                import subprocess
+                CONTROLLER.push_log("[i] Proxy test & clean started (keeping working proxies only)...")
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, os.path.join(BASE_DIR, "sort_proxies.py"), "--workers", "150", "--timeout", "5"],
+                        cwd=BASE_DIR, capture_output=True, text=True, timeout=600
+                    )
+                    for ln in (proc.stdout or "").splitlines():
+                        if ln.strip():
+                            CONTROLLER.push_log(ln)
+                    if proc.stderr:
+                        CONTROLLER.push_log("[-] Proxy sort stderr: " + proc.stderr.strip()[:200])
+                    game_protocol.reload_proxy_pool()
+                except Exception as exc:
+                    CONTROLLER.push_log(f"[-] Proxy sort failed: {exc}")
+            threading.Thread(target=_run_proxy_sort, daemon=True).start()
+            self._send_json(200, {"ok": True, "message": "Proxy test & clean started in background — check console logs"})
         elif parsed.path == "/api/delete-all":
             if CONTROLLER.running:
                 CONTROLLER.stop()
