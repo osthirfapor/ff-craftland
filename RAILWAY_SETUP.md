@@ -9,7 +9,7 @@
 5. Set `CRAFTLAND_USER` and `CRAFTLAND_PASS` in Railway Variables to private, strong values. The server will not start on Railway until `CRAFTLAND_PASS` is set.
 6. Generate a public Railway domain in the service's Networking settings.
 
-By default, uploads are written to `CRAFTLAND_DATA_DIR/accounts.json`; a mounted `/data` Volume keeps that file through redeploys. Supabase can be used instead so account data is stored in the database and loaded again at app startup.
+By default, uploads are written to `CRAFTLAND_DATA_DIR/accounts.json` and `CRAFTLAND_DATA_DIR/proxies.txt`; a mounted `/data` Volume keeps them through redeploys. Each UID gets a stable proxy across the full pool, spreading separate services across different proxies without changing login concurrency settings. Supabase can be used instead so account data is stored in the database and loaded again at app startup.
 
 ## Supabase account storage
 
